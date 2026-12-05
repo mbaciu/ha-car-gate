@@ -1,0 +1,20 @@
+# Car gate - stand-in sensors for setups WITHOUT a Frigate "parking" zone.
+# Add this file only if you don't have the zone_parking_* entities. With it:
+# - auto-close closes after the delay without checking for people/cars,
+# - the pedestrian retry never retries (a stopped close is always respected),
+# - "car arriving" never fires.
+template:
+  - binary_sensor:
+      - name: zone_parking_person_occupancy
+        unique_id: car_gate_stub_person_occupancy
+        state: "off"
+  - sensor:
+      - name: zone_parking_person_count
+        unique_id: car_gate_stub_person_count
+        state: "0"
+      - name: zone_parking_car_count
+        unique_id: car_gate_stub_car_count
+        state: "0"
+      - name: zone_parking_car_active_count
+        unique_id: car_gate_stub_car_active_count
+        state: "0"

@@ -1,0 +1,1064 @@
+# Car gate - verified control for a step-by-step gate board (OPEN-STOP-CLOSE-STOP)
+# with two limit switches and one impulse relay (e.g. Shelly Plus Uni).
+# https://github.com/mbaciu/ha-car-gate  -  MIT licence
+#
+# Needs these entity ids (rename yours under Settings -> Entities -> entity ID):
+#   binary_sensor.car_gate_closed_limit   ON = gate fully closed
+#   binary_sensor.car_gate_open_limit     ON = gate fully open
+#   switch.car_gate_impulse               the gate's step-by-step input; set a 1 s auto-off ON THE RELAY
+# Camera parts (optional, Frigate "parking" zone): binary_sensor.zone_parking_person_occupancy,
+#   sensor.zone_parking_person_count, sensor.zone_parking_car_count, sensor.zone_parking_car_active_count.
+#   No camera? Also add car_gate_no_camera.yaml.
+input_select:
+  car_gate_state:
+    name: Car gate state
+    icon: mdi:gate
+    options:
+    - locked
+    - unlocked
+    - locking
+    - unlocking
+    - stopped
+  car_gate_direction:
+    name: Car gate direction
+    icon: mdi:swap-horizontal
+    options:
+    - opening
+    - closing
+  car_gate_last_move_source:
+    name: Car gate last move source
+    icon: mdi:source-branch
+    options:
+    - ha
+    - remote
+    - gate_auto_close
+    - unknown
+input_number:
+  car_gate_open_time:
+    name: Car gate open time
+    icon: mdi:timer-arrow-up
+    min: 5
+    max: 120
+    step: 0.1
+    unit_of_measurement: s
+    mode: box
+  car_gate_close_time:
+    name: Car gate close time
+    icon: mdi:timer-arrow-down
+    min: 5
+    max: 120
+    step: 0.1
+    unit_of_measurement: s
+    mode: box
+  car_gate_auto_close_minutes:
+    name: Car gate auto-close minutes
+    icon: mdi:timer-cog
+    min: 1
+    max: 10
+    step: 1
+    unit_of_measurement: min
+    mode: slider
+input_boolean:
+  car_gate_auto_close:
+    name: Car gate auto-close
+    icon: mdi:timer-lock
+counter:
+  car_gate_presses_today:
+    name: Car gate presses today
+    icon: mdi:gesture-tap-button
+    restore: true
+  car_gate_remote_moves_today:
+    name: Car gate remote moves today
+    icon: mdi:remote
+    restore: true
+template:
+- lock:
+  - name: Car gate
+    unique_id: car_gate_lock
+    optimistic: false
+    lock:
+    - action: script.car_gate_close
+    unlock:
+    - action: script.car_gate_open
+    state: '{% set s = states(''input_select.car_gate_state'') %}{{ ''jammed'' if s == ''stopped'' else
+      s }}'
+script:
+  car_gate_move:
+    alias: Car gate - move to position (verified)
+    icon: mdi:gate-arrow-right
+    description: 'Moves the car gate to fully OPEN or fully CLOSED using the 4-step logic measured live
+      (OPEN-STOP-CLOSE-STOP; after a stop the next press reverses the last direction, tracked in input_select.car_gate_direction).
+      Never reverses a moving motor: it lets the gate finish its run, then presses. Cases: at target ->
+      nothing. Moving toward target -> just wait. Moving away -> wait for it to reach the far end, then
+      1 press. Stopped, last direction AWAY from target -> 1 press (goes toward target). Stopped, last
+      direction TOWARD target -> next press would go away: 1 press, let it reach the far end, 1 press.
+      At the far end -> 1 press, confirm it left within 5s (re-press once only if it never moved). Max
+      presses per command: 3. mode restart: a newer command replaces the running one; it first waits until
+      4s have passed since the last press, so a replaced command can never land a press while the gate
+      is still starting (it leaves an end ~1.3s after a press) - the new run then re-reads the real situation.
+      Arrival timeout = 2x measured travel + 10s. A timeout means someone stopped it (remote) or something
+      blocks it: the command ends WITHOUT pressing again - a deliberate stop is respected (closing it
+      later is the auto-close phase''s job). Any remote movement cancels this script (see the state automation).
+      30 HA presses/day budget. PHASE 2: every interrupted CLOSE (reversed to open, stopped mid-way, timeout)
+      is handed to script.car_gate_pedestrian_retry, which retries only when Frigate saw a person in the
+      parking zone and only once the zone is clear (max 2 retries); without a person the stop is respected.
+      Not yet: auto-close, jam alerts.'
+    mode: restart
+    fields:
+      target:
+        name: Target position
+        required: true
+        selector:
+          select:
+            options:
+            - open
+            - closed
+      attempt:
+        name: Attempt (internal, pedestrian retries)
+        selector:
+          number:
+            min: 0
+            max: 5
+    variables:
+      target_sensor: '{{ ''binary_sensor.car_gate_closed_limit'' if target == ''closed'' else ''binary_sensor.car_gate_open_limit''
+        }}'
+      far_sensor: '{{ ''binary_sensor.car_gate_open_limit'' if target == ''closed'' else ''binary_sensor.car_gate_closed_limit''
+        }}'
+      toward: '{{ ''closing'' if target == ''closed'' else ''opening'' }}'
+      travel: '{{ states(''input_number.car_gate_close_time'' if target == ''closed'' else ''input_number.car_gate_open_time'')
+        | float(25) }}'
+      arrive_timeout: '{{ (travel * 2 + 10) | round(0) | int }}'
+    sequence:
+    - alias: A new command supersedes any pending pedestrian retry
+      action: script.turn_off
+      target:
+        entity_id: script.car_gate_pedestrian_retry
+    - if:
+      - condition: template
+        value_template: '{{ is_state(target_sensor, ''on'') }}'
+      then:
+      - stop: Already at target
+    - if:
+      - condition: numeric_state
+        entity_id: counter.car_gate_presses_today
+        above: 29
+      then:
+      - action: script.car_gate_notify
+        data:
+          title: Car gate
+          message: Daily limit of 30 presses reached - automatic command ignored. Use the remote.
+      - stop: Daily press budget used up
+    - alias: 'Settle guard: never press within 4s of the previous press (restart safety)'
+      if:
+      - condition: template
+        value_template: '{{ (now() - states.switch.car_gate_impulse.last_changed).total_seconds() < 4
+          or is_state(''switch.car_gate_impulse'', ''on'') }}'
+      then:
+      - delay:
+          seconds: 4
+      - if:
+        - condition: template
+          value_template: '{{ is_state(target_sensor, ''on'') }}'
+        then:
+        - stop: Already at target
+    - alias: 'MOVING (between ends): never press a moving gate - let it finish its run'
+      if:
+      - condition: state
+        entity_id: binary_sensor.car_gate_open_limit
+        state: 'off'
+      - condition: state
+        entity_id: binary_sensor.car_gate_closed_limit
+        state: 'off'
+      - condition: state
+        entity_id: input_select.car_gate_state
+        state:
+        - locking
+        - unlocking
+      then:
+      - wait_for_trigger:
+        - trigger: state
+          entity_id:
+          - binary_sensor.car_gate_open_limit
+          - binary_sensor.car_gate_closed_limit
+          to: 'on'
+          for:
+            seconds: 1
+        - trigger: state
+          entity_id: input_select.car_gate_state
+          to: stopped
+        timeout:
+          seconds: '{{ arrive_timeout }}'
+      - if:
+        - condition: template
+          value_template: '{{ is_state(target_sensor, ''on'') }}'
+        then:
+        - stop: Arrived at target on its own
+      - if:
+        - condition: state
+          entity_id: binary_sensor.car_gate_open_limit
+          state: 'off'
+        - condition: state
+          entity_id: binary_sensor.car_gate_closed_limit
+          state: 'off'
+        then:
+        - action: logbook.log
+          data:
+            name: Car gate
+            entity_id: input_select.car_gate_state
+            message: 'wanted {{ target }}: the moving gate was stopped by someone before reaching an end
+              - respecting the stop'
+        - alias: 'Phase 2: hand a failed CLOSE to the pedestrian retry (it decides: person nearby -> retry
+            when clear, else respect)'
+          action: script.turn_on
+          target:
+            entity_id: script.car_gate_pedestrian_retry
+          data:
+            variables:
+              target: '{{ target }}'
+              attempt: '{{ attempt | default(0) | int }}'
+        - stop: Stopped mid-way by someone while moving
+    - alias: STOPPED (between ends)
+      if:
+      - condition: state
+        entity_id: binary_sensor.car_gate_open_limit
+        state: 'off'
+      - condition: state
+        entity_id: binary_sensor.car_gate_closed_limit
+        state: 'off'
+      - condition: state
+        entity_id: input_select.car_gate_state
+        state: stopped
+      then:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_last_move_source
+        data:
+          option: ha
+      - alias: 'Press: resumes in the opposite of the last direction'
+        action: switch.turn_on
+        target:
+          entity_id: switch.car_gate_impulse
+      - wait_for_trigger:
+        - trigger: state
+          entity_id:
+          - binary_sensor.car_gate_open_limit
+          - binary_sensor.car_gate_closed_limit
+          to: 'on'
+          for:
+            seconds: 1
+        - trigger: state
+          entity_id: input_select.car_gate_state
+          to: stopped
+        timeout:
+          seconds: '{{ arrive_timeout }}'
+      - if:
+        - condition: template
+          value_template: '{{ is_state(target_sensor, ''on'') }}'
+        then:
+        - stop: Reached target from stopped
+      - if:
+        - condition: state
+          entity_id: binary_sensor.car_gate_open_limit
+          state: 'off'
+        - condition: state
+          entity_id: binary_sensor.car_gate_closed_limit
+          state: 'off'
+        then:
+        - action: logbook.log
+          data:
+            name: Car gate
+            entity_id: input_select.car_gate_state
+            message: 'wanted {{ target }}: resumed from stopped, then stopped again by someone/something
+              before an end - respecting it, not pressing'
+        - alias: 'Phase 2: hand a failed CLOSE to the pedestrian retry (it decides: person nearby -> retry
+            when clear, else respect)'
+          action: script.turn_on
+          target:
+            entity_id: script.car_gate_pedestrian_retry
+          data:
+            variables:
+              target: '{{ target }}'
+              attempt: '{{ attempt | default(0) | int }}'
+        - stop: No end after resume
+    - alias: 'Still between ends (stopped by someone while we waited): respect it'
+      if:
+      - condition: state
+        entity_id: binary_sensor.car_gate_open_limit
+        state: 'off'
+      - condition: state
+        entity_id: binary_sensor.car_gate_closed_limit
+        state: 'off'
+      then:
+      - action: logbook.log
+        data:
+          name: Car gate
+          entity_id: input_select.car_gate_state
+          message: 'wanted {{ target }}: gate was stopped mid-way while waiting - respecting the stop'
+      - alias: 'Phase 2: hand a failed CLOSE to the pedestrian retry (it decides: person nearby -> retry
+          when clear, else respect)'
+        action: script.turn_on
+        target:
+          entity_id: script.car_gate_pedestrian_retry
+        data:
+          variables:
+            target: '{{ target }}'
+            attempt: '{{ attempt | default(0) | int }}'
+      - stop: Stopped mid-way by someone
+    - alias: 'AT THE FAR END: 1 press, confirm it left, wait for target'
+      if:
+      - condition: template
+        value_template: '{{ is_state(far_sensor, ''on'') }}'
+      then:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_last_move_source
+        data:
+          option: ha
+      - action: switch.turn_on
+        target:
+          entity_id: switch.car_gate_impulse
+      - wait_template: '{{ is_state(far_sensor, ''off'') }}'
+        timeout:
+          seconds: 5
+      - if:
+        - condition: template
+          value_template: '{{ not wait.completed }}'
+        then:
+        - action: logbook.log
+          data:
+            name: Car gate
+            entity_id: input_select.car_gate_state
+            message: press not acknowledged in 5s (gate never moved) - pressing once more
+        - action: switch.turn_on
+          target:
+            entity_id: switch.car_gate_impulse
+        - wait_template: '{{ is_state(far_sensor, ''off'') }}'
+          timeout:
+            seconds: 5
+        - if:
+          - condition: template
+            value_template: '{{ not wait.completed }}'
+          then:
+          - action: script.car_gate_notify
+            data:
+              title: Car gate
+              message: The gate does not respond (2 presses, it did not move).
+          - stop: Gate does not respond
+      - wait_for_trigger:
+        - trigger: state
+          entity_id:
+          - binary_sensor.car_gate_open_limit
+          - binary_sensor.car_gate_closed_limit
+          to: 'on'
+          for:
+            seconds: 1
+        - trigger: state
+          entity_id: input_select.car_gate_state
+          to: stopped
+        timeout:
+          seconds: '{{ arrive_timeout }}'
+      - choose:
+        - conditions:
+          - condition: template
+            value_template: '{{ is_state(target_sensor, ''on'') }}'
+          sequence:
+          - stop: Reached target
+        - conditions:
+          - condition: state
+            entity_id: binary_sensor.car_gate_open_limit
+            state: 'off'
+          - condition: state
+            entity_id: binary_sensor.car_gate_closed_limit
+            state: 'off'
+          - condition: state
+            entity_id: input_select.car_gate_state
+            state: stopped
+          sequence:
+          - action: logbook.log
+            data:
+              name: Car gate
+              entity_id: input_select.car_gate_state
+              message: 'wanted {{ target }}: stopped mid-way by someone - respecting the stop, not pressing
+                again'
+          - alias: 'Phase 2: hand a failed CLOSE to the pedestrian retry (it decides: person nearby ->
+              retry when clear, else respect)'
+            action: script.turn_on
+            target:
+              entity_id: script.car_gate_pedestrian_retry
+            data:
+              variables:
+                target: '{{ target }}'
+                attempt: '{{ attempt | default(0) | int }}'
+        - conditions:
+          - condition: template
+            value_template: '{{ wait.trigger is not none }}'
+          sequence:
+          - action: logbook.log
+            data:
+              name: Car gate
+              entity_id: input_select.car_gate_state
+              message: wanted {{ target }} but it went back to the far end (remote/photocell) - accepting,
+                not pressing again
+          - alias: 'Phase 2: hand a failed CLOSE to the pedestrian retry (it decides: person nearby ->
+              retry when clear, else respect)'
+            action: script.turn_on
+            target:
+              entity_id: script.car_gate_pedestrian_retry
+            data:
+              variables:
+                target: '{{ target }}'
+                attempt: '{{ attempt | default(0) | int }}'
+        default:
+        - action: logbook.log
+          data:
+            name: Car gate
+            entity_id: input_select.car_gate_state
+            message: 'wanted {{ target }}: no end position in {{ arrive_timeout }}s - stopped by someone/something,
+              not pressing again'
+        - alias: 'Phase 2: hand a failed CLOSE to the pedestrian retry (it decides: person nearby -> retry
+            when clear, else respect)'
+          action: script.turn_on
+          target:
+            entity_id: script.car_gate_pedestrian_retry
+          data:
+            variables:
+              target: '{{ target }}'
+              attempt: '{{ attempt | default(0) | int }}'
+  car_gate_stop:
+    alias: Car gate - stop
+    icon: mdi:stop-circle
+    description: Stops a MOVING car gate (one press, 4-step logic). Cancels any HA command first so it
+      is not resumed. Does nothing if the gate is at an end or already stopped (a press there would start
+      it).
+    mode: single
+    sequence:
+    - condition: state
+      entity_id: input_select.car_gate_state
+      state:
+      - locking
+      - unlocking
+    - condition: state
+      entity_id: binary_sensor.car_gate_open_limit
+      state: 'off'
+    - condition: state
+      entity_id: binary_sensor.car_gate_closed_limit
+      state: 'off'
+    - action: script.turn_off
+      target:
+        entity_id:
+        - script.car_gate_move
+        - script.car_gate_pedestrian_retry
+    - action: input_select.select_option
+      target:
+        entity_id: input_select.car_gate_last_move_source
+      data:
+        option: ha
+    - action: switch.turn_on
+      target:
+        entity_id: switch.car_gate_impulse
+  car_gate_pedestrian_retry:
+    alias: Car gate - pedestrian retry
+    icon: mdi:walk
+    description: PHASE 2. Called by script.car_gate_move when a CLOSE did not finish (photocell reversed
+      it back to open, or it was stopped mid-way). Retries only if Frigate saw a person in the parking
+      zone now or within the last 60s - otherwise the stop is treated as deliberate and respected. Waits
+      until the zone has been clear of people for 15s (max 5 min), then closes again via script.car_gate_move
+      with attempt+1. Max 2 retries. Cancelled by any remote movement, script.car_gate_stop or the raw
+      manual press.
+    mode: restart
+    fields:
+      target:
+        name: Target
+        selector:
+          select:
+            options:
+            - open
+            - closed
+      attempt:
+        name: Attempt
+        selector:
+          number:
+            min: 0
+            max: 5
+    variables:
+      next_attempt: '{{ (attempt | default(0) | int) + 1 }}'
+    sequence:
+    - condition: template
+      value_template: '{{ target == ''closed'' }}'
+    - if:
+      - condition: template
+        value_template: '{{ next_attempt > 2 }}'
+      then:
+      - action: script.car_gate_notify
+        data:
+          title: Car gate
+          message: The gate could not close even after 2 retries (person in the zone / obstacle). Check
+            the gate.
+      - stop: Retry budget used up
+    - alias: Was a pedestrian involved? (person in parking zone now or in the last 60s)
+      condition: template
+      value_template: '{% set p = states.binary_sensor.zone_parking_person_occupancy %}{{ p is not none
+        and (p.state == ''on'' or (now() - p.last_changed).total_seconds() < 60 or states(''sensor.zone_parking_person_count'')
+        | int(0) > 0) }}'
+    - action: logbook.log
+      data:
+        name: Car gate
+        entity_id: input_select.car_gate_state
+        message: close interrupted with a person in the parking zone - will close again once the zone
+          is clear for 15s (retry {{ next_attempt }}/2)
+    - alias: Wait for the zone to be clear for 15s
+      if:
+      - condition: state
+        entity_id: binary_sensor.zone_parking_person_occupancy
+        state: 'on'
+      then:
+      - wait_for_trigger:
+        - trigger: state
+          entity_id: binary_sensor.zone_parking_person_occupancy
+          to: 'off'
+          for:
+            seconds: 15
+        timeout:
+          minutes: 5
+        continue_on_timeout: false
+      else:
+      - delay:
+          seconds: 15
+      - condition: state
+        entity_id: binary_sensor.zone_parking_person_occupancy
+        state: 'off'
+    - alias: Gate still not closed (nobody closed it meanwhile)?
+      condition: state
+      entity_id: binary_sensor.car_gate_closed_limit
+      state: 'off'
+    - action: script.turn_on
+      target:
+        entity_id: script.car_gate_move
+      data:
+        variables:
+          target: closed
+          attempt: '{{ next_attempt }}'
+  car_gate_open:
+    alias: Car gate - open
+    description: 'Open the car gate fully (verified by limit switch, auto-retry). Fire-and-forget: hands
+      off to script.car_gate_move.'
+    mode: single
+    sequence:
+    - action: script.turn_on
+      target:
+        entity_id: script.car_gate_move
+      data:
+        variables:
+          target: open
+  car_gate_close:
+    alias: Car gate - close
+    description: 'Close the car gate fully (verified by limit switch, auto-retry). Fire-and-forget: hands
+      off to script.car_gate_move.'
+    mode: single
+    sequence:
+    - action: script.turn_on
+      target:
+        entity_id: script.car_gate_move
+      data:
+        variables:
+          target: closed
+  car_gate_toggle:
+    alias: Car gate - toggle (open / close / stop)
+    description: Card tap. Fully closed -> open. Fully open -> close. MOVING -> STOP (like the remote).
+      Stopped mid-way -> close (verified; the script works out how many presses the 4-step board needs).
+    mode: single
+    sequence:
+    - choose:
+      - conditions:
+        - condition: state
+          entity_id: binary_sensor.car_gate_closed_limit
+          state: 'on'
+        sequence:
+        - action: script.car_gate_open
+      - conditions:
+        - condition: state
+          entity_id: binary_sensor.car_gate_open_limit
+          state: 'off'
+        - condition: state
+          entity_id: input_select.car_gate_state
+          state:
+          - locking
+          - unlocking
+        sequence:
+        - action: script.car_gate_stop
+      default:
+      - action: script.car_gate_close
+  car_gate_press:
+    alias: Car gate - raw press (like the remote)
+    description: One raw press (switch.car_gate_impulse, 1s auto-off), exactly like the remote. Cancels
+      any verified HA move first so they never collide. Counted in counter.car_gate_presses_today.
+    mode: single
+    sequence:
+    - action: script.turn_off
+      target:
+        entity_id:
+        - script.car_gate_move
+        - script.car_gate_pedestrian_retry
+    - action: input_select.select_option
+      target:
+        entity_id: input_select.car_gate_last_move_source
+      data:
+        option: ha
+    - action: switch.turn_on
+      target:
+        entity_id: switch.car_gate_impulse
+  car_gate_notify:
+    alias: Car gate - notify
+    description: Every car gate message goes through here. Change the action to your phone (notify.mobile_app_<phone>)
+      or your own notify script.
+    mode: queued
+    fields:
+      title:
+        selector:
+          text: {}
+      message:
+        selector:
+          text: {}
+    sequence:
+    - action: notify.notify
+      data:
+        title: '{{ title }}'
+        message: '{{ message }}'
+  car_gate_on_person_arrived:
+    alias: Car gate - person arrived by car (hook)
+    description: 'Called by "Car gate - car arriving" when someone gets out of a car that just drove in.
+      Empty by default. Example: unlock your front door here.'
+    mode: single
+    sequence:
+    - action: logbook.log
+      data:
+        name: Car gate
+        message: person arrived by car
+automation:
+- id: car_gate_state_from_limit_switches
+  alias: Car gate - state from limit switches
+  description: 'Single source of truth for the car gate state, built from live tests on a BFT 4-step board.
+    Inputs (Shelly Plus Uni): binary_sensor.car_gate_closed_limit ON = fully closed, binary_sensor.car_gate_open_limit
+    ON = fully open. The gate board is 4-step: OPEN -> STOP -> CLOSE -> STOP -> OPEN; a press while moving
+    STOPS it, the next press goes the OPPOSITE way of the last movement; a stopped gate stays stopped
+    indefinitely; the board does NOT auto-close. This automation keeps: input_select.car_gate_state (locked
+    / unlocked / unlocking / locking / stopped), input_select.car_gate_direction (last travel direction,
+    needed to predict the next press), travel times, the source of each movement (ha / remote / gate_auto_close),
+    and daily counters. HA presses are seen directly (switch.car_gate_impulse), so a press mid-way flips
+    moving<->stopped immediately. Remote presses mid-way are invisible: a gate that does not reach an
+    end within 40s is marked stopped, and reaching an end always resyncs. Any non-HA movement off an end
+    position cancels script.car_gate_move: the remote always wins.'
+  triggers:
+  - trigger: state
+    entity_id: binary_sensor.car_gate_closed_limit
+    to: 'on'
+    for:
+      seconds: 1
+    id: closed
+  - trigger: state
+    entity_id: binary_sensor.car_gate_open_limit
+    to: 'on'
+    for:
+      seconds: 1
+    id: open
+  - trigger: state
+    entity_id: binary_sensor.car_gate_closed_limit
+    from: 'on'
+    to: 'off'
+    for:
+      seconds: 1
+    id: leaving_closed
+  - trigger: state
+    entity_id: binary_sensor.car_gate_open_limit
+    from: 'on'
+    to: 'off'
+    for:
+      seconds: 1
+    id: leaving_open
+  - trigger: state
+    entity_id: input_select.car_gate_state
+    to:
+    - locking
+    - unlocking
+    for:
+      seconds: 40
+    id: travel_timeout
+  - trigger: state
+    entity_id: switch.car_gate_impulse
+    from: 'off'
+    to: 'on'
+    id: press
+  - trigger: time
+    at: 00:00:00
+    id: midnight
+  - trigger: homeassistant
+    event: start
+    id: resync
+  - trigger: event
+    event_type: automation_reloaded
+    id: resync
+  actions:
+  - choose:
+    - alias: Arrived fully closed (+ measure close time)
+      conditions:
+      - condition: trigger
+        id:
+        - closed
+        - resync
+      - condition: state
+        entity_id: binary_sensor.car_gate_closed_limit
+        state: 'on'
+      sequence:
+      - variables:
+          secs: '{{ ((trigger.to_state.last_changed - states.binary_sensor.car_gate_open_limit.last_changed).total_seconds())
+            | round(1) if trigger.id == ''closed'' else 0 }}'
+          clean: '{% set st = states.input_select.car_gate_state %}{{ trigger.id == ''closed'' and st.state
+            == ''locking'' and 0 <= (st.last_changed - states.binary_sensor.car_gate_open_limit.last_changed).total_seconds()
+            < 4 and 8 < secs < 90 }}'
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_state
+        data:
+          option: locked
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_direction
+        data:
+          option: closing
+      - if:
+        - condition: template
+          value_template: '{{ clean }}'
+        then:
+        - action: input_number.set_value
+          target:
+            entity_id: input_number.car_gate_close_time
+          data:
+            value: '{{ secs }}'
+    - alias: Arrived fully open (+ measure open time)
+      conditions:
+      - condition: trigger
+        id:
+        - open
+        - resync
+      - condition: state
+        entity_id: binary_sensor.car_gate_open_limit
+        state: 'on'
+      sequence:
+      - variables:
+          secs: '{{ ((trigger.to_state.last_changed - states.binary_sensor.car_gate_closed_limit.last_changed).total_seconds())
+            | round(1) if trigger.id == ''open'' else 0 }}'
+          clean: '{% set st = states.input_select.car_gate_state %}{{ trigger.id == ''open'' and st.state
+            == ''unlocking'' and 0 <= (st.last_changed - states.binary_sensor.car_gate_closed_limit.last_changed).total_seconds()
+            < 4 and 8 < secs < 90 }}'
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_state
+        data:
+          option: unlocked
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_direction
+        data:
+          option: opening
+      - if:
+        - condition: template
+          value_template: '{{ clean }}'
+        then:
+        - action: input_number.set_value
+          target:
+            entity_id: input_number.car_gate_open_time
+          data:
+            value: '{{ secs }}'
+    - alias: 'Left an end position: direction + who moved it'
+      conditions:
+      - condition: trigger
+        id:
+        - leaving_closed
+        - leaving_open
+      sequence:
+      - variables:
+          since_press: '{{ (trigger.to_state.last_changed - states.switch.car_gate_impulse.last_changed).total_seconds()
+            }}'
+          held: '{{ (trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds()
+            }}'
+          source: '{% if is_state(''switch.car_gate_impulse'',''on'') or (since_press >= -1 and since_press
+            < 6) %}ha{% elif trigger.id == ''leaving_open'' and 50 <= held <= 75 %}gate_auto_close{% else
+            %}remote{% endif %}'
+      - if:
+        - condition: trigger
+          id: leaving_closed
+        then:
+        - action: input_select.select_option
+          target:
+            entity_id: input_select.car_gate_state
+          data:
+            option: unlocking
+        - action: input_select.select_option
+          target:
+            entity_id: input_select.car_gate_direction
+          data:
+            option: opening
+        else:
+        - action: input_select.select_option
+          target:
+            entity_id: input_select.car_gate_state
+          data:
+            option: locking
+        - action: input_select.select_option
+          target:
+            entity_id: input_select.car_gate_direction
+          data:
+            option: closing
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_last_move_source
+        data:
+          option: '{{ source }}'
+      - if:
+        - condition: template
+          value_template: '{{ source != ''ha'' }}'
+        then:
+        - if:
+          - condition: template
+            value_template: '{{ source == ''remote'' }}'
+          then:
+          - action: counter.increment
+            target:
+              entity_id: counter.car_gate_remote_moves_today
+        - if:
+          - condition: state
+            entity_id: script.car_gate_move
+            state: 'on'
+          then:
+          - action: script.turn_off
+            target:
+              entity_id: script.car_gate_move
+          - action: logbook.log
+            data:
+              name: Car gate
+              entity_id: input_select.car_gate_state
+              message: '{{ source }} moved the gate while HA was commanding it - HA command cancelled,
+                override wins'
+        - alias: Remote/auto movement also cancels a pending pedestrian retry
+          action: script.turn_off
+          target:
+            entity_id: script.car_gate_pedestrian_retry
+    - alias: 'HA press: count it; mid-way it flips moving <-> stopped (4-step logic)'
+      conditions:
+      - condition: trigger
+        id: press
+      sequence:
+      - action: counter.increment
+        target:
+          entity_id: counter.car_gate_presses_today
+      - if:
+        - condition: state
+          entity_id: binary_sensor.car_gate_open_limit
+          state: 'off'
+        - condition: state
+          entity_id: binary_sensor.car_gate_closed_limit
+          state: 'off'
+        then:
+        - choose:
+          - alias: was moving -> now stopped (direction kept)
+            conditions:
+            - condition: state
+              entity_id: input_select.car_gate_state
+              state:
+              - locking
+              - unlocking
+            sequence:
+            - action: input_select.select_option
+              target:
+                entity_id: input_select.car_gate_state
+              data:
+                option: stopped
+          - alias: was stopped, last went OPENING -> now closing
+            conditions:
+            - condition: state
+              entity_id: input_select.car_gate_direction
+              state: opening
+            sequence:
+            - action: input_select.select_option
+              target:
+                entity_id: input_select.car_gate_direction
+              data:
+                option: closing
+            - action: input_select.select_option
+              target:
+                entity_id: input_select.car_gate_state
+              data:
+                option: locking
+          default:
+          - alias: was stopped, last went CLOSING -> now opening
+            action: input_select.select_option
+            target:
+              entity_id: input_select.car_gate_direction
+            data:
+              option: opening
+          - action: input_select.select_option
+            target:
+              entity_id: input_select.car_gate_state
+            data:
+              option: unlocking
+    - alias: 'Moving but no end reached in 40s: stopped (remote stop / obstacle)'
+      conditions:
+      - condition: trigger
+        id: travel_timeout
+      - condition: state
+        entity_id: binary_sensor.car_gate_open_limit
+        state: 'off'
+      - condition: state
+        entity_id: binary_sensor.car_gate_closed_limit
+        state: 'off'
+      sequence:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_state
+        data:
+          option: stopped
+    - alias: 'Startup in the middle: stopped'
+      conditions:
+      - condition: trigger
+        id: resync
+      - condition: state
+        entity_id: binary_sensor.car_gate_open_limit
+        state: 'off'
+      - condition: state
+        entity_id: binary_sensor.car_gate_closed_limit
+        state: 'off'
+      sequence:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.car_gate_state
+        data:
+          option: stopped
+    - alias: 'Midnight: reset daily counters'
+      conditions:
+      - condition: trigger
+        id: midnight
+      sequence:
+      - action: counter.reset
+        target:
+          entity_id:
+          - counter.car_gate_presses_today
+          - counter.car_gate_remote_moves_today
+  mode: queued
+  max: 20
+- id: car_gate_auto_close
+  alias: Car gate - auto-close
+  description: 'PHASE 3. Closes the car gate when it has been left OPEN or STOPPED half-way (e.g. stopped
+    with the remote) for input_number.car_gate_auto_close_minutes (default 10, max 10), but only when
+    the Frigate parking zone has no person and no MOVING car (sensor.zone_parking_car_active_count - the
+    plain car_count is always >0 because cars are parked there). If someone/a moving car is there at that
+    moment, it closes 1 minute after they are gone. Uses script.car_gate_move, so the 4-step logic, the
+    pedestrian retry and the 30 presses/day budget all still apply. Switch: input_boolean.car_gate_auto_close.'
+  triggers:
+  - trigger: state
+    entity_id: input_select.car_gate_state
+    to:
+    - unlocked
+    - stopped
+    for:
+      minutes: '{{ states(''input_number.car_gate_auto_close_minutes'') | int(10) }}'
+    id: open_too_long
+  - trigger: state
+    entity_id: binary_sensor.zone_parking_person_occupancy
+    to: 'off'
+    for:
+      minutes: 1
+    id: zone_clear
+  - trigger: state
+    entity_id: sensor.zone_parking_car_active_count
+    to: '0'
+    for:
+      minutes: 1
+    id: zone_clear
+  - trigger: state
+    entity_id: input_boolean.car_gate_auto_close
+    to: 'on'
+    id: enabled
+  conditions:
+  - condition: state
+    entity_id: input_boolean.car_gate_auto_close
+    state: 'on'
+  - condition: state
+    entity_id: input_select.car_gate_state
+    state:
+    - unlocked
+    - stopped
+    for:
+      minutes: '{{ states(''input_number.car_gate_auto_close_minutes'') | int(10) }}'
+  - condition: state
+    entity_id: binary_sensor.zone_parking_person_occupancy
+    state: 'off'
+  - condition: numeric_state
+    entity_id: sensor.zone_parking_car_active_count
+    below: 1
+  - condition: state
+    entity_id: script.car_gate_move
+    state: 'off'
+  - condition: state
+    entity_id: script.car_gate_pedestrian_retry
+    state: 'off'
+  actions:
+  - action: logbook.log
+    data:
+      name: Car gate
+      entity_id: input_select.car_gate_state
+      message: 'auto-close: gate {{ states(''input_select.car_gate_state'') }} for {{ states(''input_number.car_gate_auto_close_minutes'')
+        | int(10) }}+ min, parking zone clear - closing'
+  - action: script.turn_on
+    target:
+      entity_id: script.car_gate_move
+    data:
+      variables:
+        target: closed
+  mode: single
+  max_exceeded: silent
+- id: car_gate_car_arriving
+  alias: Car gate - car arriving (unlock front door, close gate)
+  description: 'Rebuilt 2026-12-02 from the old "Car (Arriving)" (deleted with the old relay on 2026-11-30).
+    A car ARRIVES = the parking-zone car count goes UP while the gate is open or opening (parked cars
+    keep the count above 0 permanently, so "count > 0" fired on every opening, also when driving out).
+    Then: when a person appears in the parking zone within 2 min (someone got out), unlock the front door;
+    close the gate once the zone has had no person and no moving car for 15 s (max 5 min) via script.car_gate_close,
+    which hands off to car_gate_move (pedestrian retry, remote always wins). If it gives up, the normal
+    auto-close (10 min) still closes it. FIX 2026-12-04 (gate closed 2.5 min after the user drove OUT):
+    a departing car makes the count drop then flicker back up for ~1 s, which looked like an arrival.
+    Now the count must stay up 5 s (trigger for) and the lower count must have been stable >30 s before
+    the rise (no car just left).'
+  triggers:
+  - trigger: state
+    entity_id: sensor.zone_parking_car_count
+    for:
+      seconds: 5
+  conditions:
+  - condition: template
+    value_template: '{{ trigger.from_state is not none and trigger.to_state.state | int(0) > trigger.from_state.state
+      | int(0) and (trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds() >
+      30 }}'
+  - condition: state
+    entity_id: input_select.car_gate_state
+    state:
+    - unlocked
+    - unlocking
+  actions:
+  - wait_template: '{{ is_state(''binary_sensor.zone_parking_person_occupancy'', ''on'') }}'
+    timeout: 00:02:00
+    continue_on_timeout: true
+  - if:
+    - condition: template
+      value_template: '{{ wait.completed }}'
+    then:
+    - action: script.car_gate_on_person_arrived
+  - wait_template: '{{ is_state(''binary_sensor.zone_parking_person_occupancy'', ''off'') and states(''sensor.zone_parking_car_active_count'')
+      | int(0) == 0 }}'
+    timeout: 00:05:00
+    continue_on_timeout: false
+  - delay: 00:00:15
+  - condition: template
+    value_template: '{{ is_state(''binary_sensor.zone_parking_person_occupancy'', ''off'') and states(''sensor.zone_parking_car_active_count'')
+      | int(0) == 0 and states(''input_select.car_gate_state'') in [''unlocked'', ''stopped''] }}'
+  - action: script.car_gate_close
+  mode: single
