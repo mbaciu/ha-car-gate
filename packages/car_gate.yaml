@@ -50,6 +50,13 @@ input_number:
     step: 0.1
     unit_of_measurement: s
     mode: box
+  car_gate_parking_cars_at_opening:
+    name: Car gate parking cars at opening
+    icon: mdi:car-multiple
+    min: 0
+    max: 10
+    step: 1
+    mode: box
   car_gate_auto_close_minutes:
     name: Car gate auto-close minutes
     icon: mdi:timer-cog
@@ -1026,8 +1033,11 @@ automation:
     which hands off to car_gate_move (pedestrian retry, remote always wins). If it gives up, the normal
     auto-close (10 min) still closes it. FIX 2026-12-04 (gate closed 2.5 min after the user drove OUT):
     a departing car makes the count drop then flicker back up for ~1 s, which looked like an arrival.
-    Now the count must stay up 5 s (trigger for) and the lower count must have been stable >30 s before
-    the rise (no car just left).'
+    Now the count must stay up 5 s (trigger for). FIX 2026-12-05: an extra "lower count stable >30 s"
+    rule blocked real arrivals (Frigate flickers the count for <1 s every few minutes). Replaced by a
+    baseline: input_number.car_gate_parking_cars_at_opening = car count when the gate starts opening
+    (automation car_gate_parking_baseline); an arrival = count held 5 s ABOVE that baseline. A departing
+    car only lowers the count, so it can never pass.'
   triggers:
   - trigger: state
     entity_id: sensor.zone_parking_car_count
@@ -1036,8 +1046,8 @@ automation:
   conditions:
   - condition: template
     value_template: '{{ trigger.from_state is not none and trigger.to_state.state | int(0) > trigger.from_state.state
-      | int(0) and (trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds() >
-      30 }}'
+      | int(0) and trigger.to_state.state | int(0) > states(''input_number.car_gate_parking_cars_at_opening'')
+      | int(0) }}'
   - condition: state
     entity_id: input_select.car_gate_state
     state:
@@ -1062,3 +1072,19 @@ automation:
       | int(0) == 0 and states(''input_select.car_gate_state'') in [''unlocked'', ''stopped''] }}'
   - action: script.car_gate_close
   mode: single
+- id: car_gate_parking_baseline
+  alias: Car gate - remember parked cars when the gate starts opening
+  description: Stores sensor.zone_parking_car_count at the moment the gate starts opening, so
+    car_gate_car_arriving only reacts to MORE cars than were there before (a real arrival), never to a
+    departing car's count flicker.
+  triggers:
+  - trigger: state
+    entity_id: input_select.car_gate_state
+    to: unlocking
+  actions:
+  - action: input_number.set_value
+    target:
+      entity_id: input_number.car_gate_parking_cars_at_opening
+    data:
+      value: '{{ [states(''sensor.zone_parking_car_count'') | int(0), 10] | min }}'
+  mode: queued

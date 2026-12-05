@@ -24,7 +24,7 @@ out how many presses are needed. It never presses a gate that is moving, and the
 | `counter.car_gate_presses_today` / `_remote_moves_today` | daily counters |
 | **Auto-close** | closes a gate left open or stopped for `input_number.car_gate_auto_close_minutes`, switch `input_boolean.car_gate_auto_close` |
 | **Pedestrian retry** *(camera)* | if a close is interrupted while a person is in the zone, it closes again once the zone has been clear for 15 s (max 2 retries); with nobody there the stop is respected |
-| **Car arriving** *(camera)* | a car drives in while the gate is open → when the zone is clear it closes the gate; if someone got out it calls `script.car_gate_on_person_arrived` (empty hook - e.g. unlock your front door) |
+| **Car arriving** *(camera)* | a car drives in while the gate is open (more cars in the zone than when the gate started opening, held 5 s) → when the zone is clear it closes the gate; if someone got out it calls `script.car_gate_on_person_arrived` (empty hook - e.g. unlock your front door) |
 
 ## Install
 
